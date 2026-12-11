@@ -21,6 +21,32 @@ const PROBLEM_TEXTS = {
   CHANGE_NOT_ACCESSIBLE: "Anschluss gefährdet",
 };
 
+// mdi:pin, inline so that its size doesn't depend on ha-icon being loaded
+const PIN_ICON = `<svg class="pin-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 12V4h1V2H7v2h1v8l-2 2v2h5.2v6h1.6v-6H18v-2l-2-2z"/></svg>`;
+
+// Pin marker and button, shared by all skins. The marker sits in the collapsed
+// row, so it must never make that row taller
+const PIN_STYLES = `
+        .pin-icon { width: 1em; height: 1em; fill: currentColor; vertical-align: -0.125em; }
+        .pin-mark { color: var(--primary-color, #03a9f4); line-height: 0; }
+        .pin-btn {
+          font: inherit;
+          font-size: 0.82rem;
+          line-height: 1.35;
+          white-space: nowrap;
+          color: var(--primary-text-color);
+          background: none;
+          border: 1px solid var(--divider-color, rgba(127, 127, 127, 0.4));
+          border-radius: 12px;
+          padding: 2px 10px;
+          cursor: pointer;
+        }
+        .pin-btn:hover { background: rgba(127, 127, 127, 0.16); }
+        .pin-btn:disabled { opacity: 0.5; cursor: default; }
+        .pin-btn[aria-pressed="true"] .pin-icon { color: var(--primary-color, #03a9f4); }
+        /* not reachable by keyboard while the details are closed */
+        .detail-wrap:not(.wrap-open) .pin-btn { visibility: hidden; }`;
+
 // The integration sends "Details" as str(list) (Python repr, mostly single
 // quotes, double quotes for strings containing an apostrophe). Convert that
 // to JSON by re-encoding every string literal instead of blindly swapping quotes.
@@ -73,6 +99,8 @@ class DbInfoCard extends HTMLElement {
     this._expandedKey = null;
     this._lastStates = null;
     this.shadowRoot.addEventListener("click", (e) => {
+      const pin = e.target.closest(".pin-btn");
+      if (pin) return this._togglePin(pin);
       const row = e.target.closest(".main-row");
       if (row) this._toggle(row.getAttribute("data-key"));
     });
@@ -108,6 +136,8 @@ class DbInfoCard extends HTMLElement {
     const states = Object.keys(hass.states)
       .filter(id => id.startsWith(prefix))
       .map(id => hass.states[id]);
+    const pinSensor = this._findPinSensor();
+    if (pinSensor) states.push(pinSensor);
     const last = this._lastStates;
     // the default skin picks its status colours by light/dark mode
     const dark = !!(hass.themes && hass.themes.darkMode);
@@ -125,6 +155,54 @@ class DbInfoCard extends HTMLElement {
       row.querySelector(".expand-cell").textContent = open ? "▴" : "▾";
       row.nextElementSibling.querySelector(".detail-wrap").classList.toggle("wrap-open", open);
     });
+  }
+
+  // The sensor with the pinned connection belongs to the same device as the
+  // connection sensors. Looked up there and not by name, since entity ids can
+  // be renamed. undefined with a db_info version that can't pin yet.
+  _findPinSensor() {
+    const { entities, states } = this._hass;
+    const prefix = this._config.entity_prefix;
+    const cache = this._pinCandidates;
+    if (!cache || cache.entities !== entities || cache.prefix !== prefix) {
+      const all = Object.values(entities || {});
+      const own = all.find(e => e.entity_id.startsWith(prefix) && e.device_id);
+      const ids = own
+        ? all.filter(e => e.device_id === own.device_id && e.entity_id.startsWith("sensor.")).map(e => e.entity_id)
+        : [];
+      this._pinCandidates = { entities, prefix, ids };
+    }
+    return this._pinCandidates.ids
+      .map(id => states[id])
+      .find(state => state && state.attributes.Pinned !== undefined);
+  }
+
+  _isPinned(sensor) {
+    return sensor.attributes.Pinned === true;
+  }
+
+  _pinMark(sensor) {
+    return this._isPinned(sensor) ? `<span class="pin-mark" title="Angepinnt">${PIN_ICON}</span>` : "";
+  }
+
+  _pinButton(sensor) {
+    if (!this._findPinSensor()) return "";
+    const pinned = this._isPinned(sensor);
+    return `<button type="button" class="pin-btn" data-entity="${esc(sensor.entity_id)}" aria-pressed="${pinned}"
+      title="${pinned ? "Nicht mehr anpinnen" : "Bleibt bis zur Ankunft in der Karte und wird weiter aktualisiert"}">${PIN_ICON} ${pinned ? "Lösen" : "Anpinnen"}</button>`;
+  }
+
+  async _togglePin(button) {
+    const service = button.getAttribute("aria-pressed") === "true" ? "unpin_connection" : "pin_connection";
+    button.disabled = true;
+    try {
+      // On success the pin sensor changes, which renders the card again
+      await this._hass.callService("db_info", service, {}, { entity_id: button.dataset.entity });
+    } catch (e) {
+      // Home Assistant has already shown the error
+      console.warn("db-info-card: Anpinnen fehlgeschlagen", e);
+    }
+    button.disabled = false;
   }
 
   // Arrival stop and time are part of the key: the same train can show up
@@ -233,8 +311,14 @@ class DbInfoCard extends HTMLElement {
       (this._departureTimestamp(a) - this._departureTimestamp(b)) ||
       a.entity_id.localeCompare(b.entity_id, undefined, { numeric: true })
     );
-    const max = Math.min(parseInt(this._config.max_connections) || 5, sensors.length);
-    return sensors.slice(0, max);
+    const max = parseInt(this._config.max_connections) || 5;
+    // The pinned connection comes first and takes the place of another one:
+    // the card must not grow beyond max_connections
+    const pin = this._findPinSensor();
+    if (!pin || !this._isPinned(pin) || !this._departureTimestamp(pin)) return sensors.slice(0, max);
+    const pinKey = this._connectionKey(pin.attributes);
+    const others = sensors.filter(s => this._connectionKey(s.attributes) !== pinKey);
+    return [pin, ...others].slice(0, max);
   }
 
   _departureTimestamp(sensor) {
@@ -487,6 +571,7 @@ class DbInfoCard extends HTMLElement {
         return `
         <div class="db-conn${canceled ? " db-canceled" : ""}">
           <div class="main-row db-head dbc-head" data-key="${esc(key)}">
+            ${this._pinMark(sensor)}
             ${this._config.show_start ? `<div class="dbc-start">${esc(this._formatStart(attr.Departure))}</div>` : ""}
             <div class="dbc-times">
               <span class="db-tcol">${this._dbCompactTime(attr["Departure Time"], attr["Departure Time Real"], canceled)}</span>
@@ -502,7 +587,7 @@ class DbInfoCard extends HTMLElement {
             <div class="detail-wrap${isExpanded ? " wrap-open" : ""}">
               <div class="detail-inner">
                 <div class="db-timeline">
-                  ${meta ? `<div class="dbc-meta">${meta}</div>` : ""}
+                  <div class="dbc-meta"><span>${meta}</span>${this._pinButton(sensor)}</div>
                   ${problem ? `<div class="db-notice db-notice-detail${canceled ? " db-notice-error" : ""}">${esc(problem.text)}</div>` : ""}
                   ${this._dbTimeline(details)}
                 </div>
@@ -515,6 +600,7 @@ class DbInfoCard extends HTMLElement {
       return `
         <div class="db-conn${canceled ? " db-canceled" : ""}">
           <div class="main-row db-head" data-key="${esc(key)}">
+            ${this._pinMark(sensor)}
             <div class="db-head-top">
               <div class="db-times">
                 <span class="db-tcol">${this._dbTime(attr["Departure Time"], attr["Departure Time Real"], canceled)}</span>
@@ -534,6 +620,7 @@ class DbInfoCard extends HTMLElement {
             <div class="detail-wrap${isExpanded ? " wrap-open" : ""}">
               <div class="detail-inner">
                 <div class="db-timeline">
+                  <div class="db-actions">${this._pinButton(sensor)}</div>
                   ${detailNotice}
                   ${this._dbTimeline(details)}
                 </div>
@@ -549,6 +636,7 @@ class DbInfoCard extends HTMLElement {
     this.shadowRoot.innerHTML = `
       <style>
         :host { display: block; }
+${PIN_STYLES}
 
         .db {
           --db-red: var(--db-info-red, #ec0016);
@@ -568,7 +656,10 @@ class DbInfoCard extends HTMLElement {
         .db-conn { border-top: 1px solid var(--db-line); }
         .db-conn:first-child { border-top: none; }
 
-        .db-head { padding: 12px 0 10px 0; cursor: pointer; }
+        .db-head { position: relative; padding: 12px 0 10px 0; cursor: pointer; }
+        /* in the card's left padding, so it takes no space from the row */
+        .db-head .pin-mark { position: absolute; left: -14px; top: 16px; font-size: 12px; }
+        .dbc-head .pin-mark { top: calc(50% - 6px); }
 
         .db-head-top {
           display: flex;
@@ -732,6 +823,9 @@ class DbInfoCard extends HTMLElement {
         }
         .db-transfer-text { color: var(--db-muted); font-size: 0.9em; padding: 10px 0; }
 
+        .db-actions { text-align: right; }
+        .db-actions:empty { display: none; }
+
         .db-empty { padding: 16px 0; text-align: center; color: var(--db-muted); }
 
         /* Compact variant: one line per connection */
@@ -770,7 +864,15 @@ class DbInfoCard extends HTMLElement {
         .dbc-warn { flex: 0 0 auto; color: var(--warning-color, #c75f00); }
         .dbc-warn.db-notice-error { color: var(--db-red); }
         .dbc-head .expand-cell { flex: 0 0 auto; color: var(--db-muted); }
-        .dbc-meta { color: var(--db-muted); font-size: 0.95em; margin: 0 0 10px 0; }
+        .dbc-meta {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+          color: var(--db-muted);
+          font-size: 0.95em;
+          margin: 0 0 10px 0;
+        }
         @container (max-width: 400px) {
           .dbc-dur { display: none; }
         }
@@ -826,6 +928,7 @@ class DbInfoCard extends HTMLElement {
             <span class="summary-pill">🔁 ${esc(attr.Transfers !== undefined ? attr.Transfers : "–")} ${Number(attr.Transfers) === 1 ? "Umstieg" : "Umstiege"}</span>
             ${depDelay > 0 ? `<span class="summary-pill ${this._delayClass(depDelay)}">+${depDelay} Min Verspätung</span>` : ""}
             ${problem ? `<span class="summary-pill problem-pill">⚠️ ${esc(problem.text)}</span>` : ""}
+            ${this._pinButton(sensor)}
           </td>
         </tr>`;
 
@@ -840,7 +943,7 @@ class DbInfoCard extends HTMLElement {
           </td>
           <td class="center time-cell">${this._renderTimeCell(attr["Departure Time"], attr["Departure Time Real"], threshold)}</td>
           <td class="center time-cell">${this._renderTimeCell(attr["Arrival Time"], attr["Arrival Time Real"], threshold)}</td>
-          <td class="center expand-cell">${isExpanded ? "▴" : "▾"}</td>
+          <td class="center expand-td">${this._pinMark(sensor)}<span class="expand-cell">${isExpanded ? "▴" : "▾"}</span></td>
         </tr>
         <tr class="detail-row" style="${bgStyle}">
           <td colspan="5" class="detail-td">
@@ -869,6 +972,7 @@ class DbInfoCard extends HTMLElement {
     this.shadowRoot.innerHTML = `
       <style>
         :host { display: block; }
+${PIN_STYLES}
 
         /* padding on a border-collapse table has no effect -> wrapper */
         .card-wrap {
@@ -940,11 +1044,10 @@ class DbInfoCard extends HTMLElement {
 
         .main-row:hover td { background: rgba(127, 127, 127, 0.08); }
 
-        .expand-cell {
-          color: var(--secondary-text-color);
-          font-size: 0.85em;
-          width: 1.5em;
-        }
+        .expand-td { font-size: 0.85em; width: 1.5em; }
+        .expand-cell { color: var(--secondary-text-color); }
+        /* out of the flow: in a corner of the cell, above the arrow */
+        .expand-td .pin-mark { position: absolute; top: 3px; right: 2px; }
 
         /* Detail expansion */
         .detail-td { padding: 0 !important; }

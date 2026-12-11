@@ -23,6 +23,7 @@ journey.
 - Three [skins](#-skins): a compact table, a layout modelled on bahn.de and a one-line variant of it
 - Real-time delays, cancellations and warnings such as "Anschluss gefährdet"
 - Click a connection to expand its details (stops, platforms, train direction, per-segment delays, transfers)
+- [Pin a connection](#-pinning-a-connection) to keep it in the card until it has arrived
 - Light and dark mode, switching automatically with your Home Assistant theme
 - Visual card editor in the Home Assistant style (no YAML required)
 
@@ -144,6 +145,20 @@ Clicking a connection expands it to show:
   platform display. Requires a DB Info version that provides `Departure Direction`
 - **Notes:** Realtime messages from Deutsche Bahn for a leg (e.g. `Verspätung aus vorheriger Fahrt`) are shown below
   it in the expanded details, in all skins. Requires DB Info 5.3.0 or newer; with older versions nothing is shown
+
+---
+
+## 📌 Pinning a Connection
+
+Expand a connection and click **Anpinnen** to keep it in the card, e.g. to follow a delayed train or the transfers of
+the journey you are on. It stays at the top, marked with a pin, and keeps being updated until it has arrived or you
+click **Lösen**.
+
+- The card does not get taller: the pinned connection counts towards `max_connections` and takes the place of the last
+  one if necessary
+- There is one pinned connection per DB Info entry. It is stored in Home Assistant, so it applies to all users,
+  devices and cards showing that entry
+- Requires a DB Info version with the `…_angepinnte_verbindung` sensor; with older versions there is no pin button
 
 ---
 

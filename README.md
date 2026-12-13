@@ -22,6 +22,7 @@ journey.
 - Displays the connections of a DB Info entry (1–5 configurable)
 - Three [skins](#-skins): a compact table, a layout modelled on bahn.de and a one-line variant of it
 - Real-time delays, cancellations and warnings such as "Anschluss gefährdet"
+- Optionally door to door: include the walk to the first stop and from the last stop
 - Click a connection to expand its details (stops, platforms, train direction, per-segment delays, transfers)
 - [Pin a connection](#-pinning-a-connection) to keep it in the card until it has arrived
 - Light and dark mode, switching automatically with your Home Assistant theme
@@ -75,6 +76,8 @@ title: Zuhause → Würzburg Hbf      # optional
 skin: default                      # optional: default, db or db-compact
 show_start: true                   # optional, default: true
 show_problems: false               # optional, default: false
+show_walk_before: false            # optional, default: false
+show_walk_after: false             # optional, default: false
 delay_threshold: 5                 # optional, default: 5
 max_connections: 5                 # optional, default: 5
 hide_city: Würzburg, Randersacker   # optional, comma-separated
@@ -89,6 +92,8 @@ hide_city: Würzburg, Randersacker   # optional, comma-separated
 | `skin`            | `string`  | `default`    | Look of the card: `default` (table), `db` (layout modelled on the connection list of bahn.de) or `db-compact` (the `db` look with one line per connection), see [Skins](#-skins) |
 | `show_start`      | `boolean` | `true`       | Show or hide the "Start" column (in the `db` skin: the start stop and platform below the times)            |
 | `show_problems`   | `boolean` | `false`      | Show warnings like "Anschluss gefährdet" directly below the connection name. They are always shown in the expanded details |
+| `show_walk_before` | `boolean` | `false`     | Include the walk from the start location to the first stop: the departure and duration count from the moment you have to leave, and the walk is shown in the details. Only for a zone or a person as start, needs DB Info 5.6 or later |
+| `show_walk_after` | `boolean` | `false`      | Include the walk from the last stop to the destination location in the arrival, duration and details. Only for a zone or a person as destination, needs DB Info 5.6 or later |
 | `delay_threshold` | `number`  | `5`          | Minutes of delay from which the time is shown in red                                                       |
 | `max_connections` | `number`  | `5`          | Number of connections to display (1–5). The integration always fetches 5; this limits how many are shown   |
 | `hide_city`       | `string`  | _(none)_     | Hides city names in the start column, e.g. `Letzter Hieb, Würzburg` → `Letzter Hieb`, `Darmstadt-Wixhausen` → `Wixhausen`. Multiple cities can be given comma-separated (`Stuttgart, S-Feuerbach`) or as a YAML list |

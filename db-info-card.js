@@ -117,6 +117,8 @@ class DbInfoCard extends HTMLElement {
       skin: "default",
       show_start: true,
       show_problems: false,
+      show_walk_before: false,
+      show_walk_after: false,
       delay_threshold: 5,
       max_connections: 5,
       hide_city: "",
@@ -268,6 +270,77 @@ class DbInfoCard extends HTMLElement {
     const r = this._parseDate(real);
     if (!p || !r) return 0;
     return Math.round((r - p) / 60000);
+  }
+
+  // ---------------------------------------------------------------------
+  // Walks to the first and from the last stop (db_info "Walk Before" /
+  // "Walk After", "Leave At", "Arrive At Destination"). Shown only with
+  // show_walk_before / show_walk_after and a db_info that sends them.
+  // ---------------------------------------------------------------------
+
+  // {minutes, meters} of the walk, or null if it is hidden or there is none
+  _walk(attr, which) {
+    if (!this._config[which === "before" ? "show_walk_before" : "show_walk_after"]) return null;
+    const minutes = Number(attr[which === "before" ? "Walk Before" : "Walk After"]);
+    if (!(minutes > 0)) return null;
+    const meters = Number(attr[which === "before" ? "Walk Before Distance" : "Walk After Distance"]);
+    return { minutes, meters: meters > 0 ? meters : null };
+  }
+
+  _walkText(walk) {
+    const parts = [`${walk.minutes}&nbsp;min`];
+    if (walk.meters) {
+      parts.push(walk.meters >= 1000
+        ? `${(walk.meters / 1000).toLocaleString("de-DE", { maximumFractionDigits: 1 })}&nbsp;km`
+        : `${walk.meters}&nbsp;m`);
+    }
+    return `🚶 Fußweg · ${parts.join(" · ")}`;
+  }
+
+  _shift(isoString, ms) {
+    const d = this._parseDate(isoString);
+    return d ? new Date(d.getTime() + ms).toISOString() : null;
+  }
+
+  _formatDuration(ms) {
+    if (!(ms >= 0)) return "";
+    const total = Math.round(ms / 60000);
+    const h = Math.floor(total / 60);
+    return h > 0 ? `${h}h ${total % 60}min` : `${total}min`;
+  }
+
+  // Departure, arrival and duration of a connection, door to door for the
+  // walks that are shown. Planned and realtime values move by the same
+  // amount, so the delay colours stay those of the vehicle.
+  _times(attr) {
+    const t = {
+      depPlanned: attr["Departure Time"], depReal: attr["Departure Time Real"],
+      arrPlanned: attr["Arrival Time"], arrReal: attr["Arrival Time Real"],
+      duration: attr.Duration,
+    };
+    let shifted = false;
+    const leave = this._walk(attr, "before") && this._parseDate(attr["Leave At"]);
+    const dep = this._parseDate(t.depReal) || this._parseDate(t.depPlanned);
+    if (leave && dep) {
+      const lead = leave - dep;
+      t.depPlanned = this._shift(t.depPlanned, lead);
+      t.depReal = this._shift(t.depReal, lead);
+      shifted = true;
+    }
+    const reach = this._walk(attr, "after") && this._parseDate(attr["Arrive At Destination"]);
+    const arr = this._parseDate(t.arrReal) || this._parseDate(t.arrPlanned);
+    if (reach && arr) {
+      const lag = reach - arr;
+      t.arrPlanned = this._shift(t.arrPlanned, lag);
+      t.arrReal = this._shift(t.arrReal, lag);
+      shifted = true;
+    }
+    if (shifted) {
+      const from = this._parseDate(t.depReal) || this._parseDate(t.depPlanned);
+      const to = this._parseDate(t.arrReal) || this._parseDate(t.arrPlanned);
+      t.duration = from && to ? this._formatDuration(to - from) : t.duration;
+    }
+    return t;
   }
 
   _renderTimeCell(planned, real, threshold) {
@@ -452,8 +525,21 @@ class DbInfoCard extends HTMLElement {
     return "";
   }
 
+  // Drops a walk between two legs that arrive and leave at the same stop
+  // (e.g. a platform change at Würzburg Hbf): the transfer row says enough
+  _dropStationWalks(details) {
+    const stop = name => String(name || "").trim().toLowerCase();
+    return details.filter((seg, i) => {
+      if (seg.Name !== "Fußweg") return true;
+      const prev = details[i - 1], next = details[i + 1];
+      if (!prev || !next || prev.Name === "Fußweg" || next.Name === "Fußweg") return true;
+      return !stop(prev.Arrival) || stop(prev.Arrival) !== stop(next.Departure);
+    });
+  }
+
   // Bar with one block per leg, width proportional to its duration
-  _dbProductBar(details) {
+  _dbProductBar(details, attr = {}) {
+    const walk = `<span class="db-bar-walk" title="Fußweg">🚶</span>`;
     const parts = details.map(seg => {
       if (seg.Name === "Fußweg") return `<span class="db-bar-walk" title="Fußweg">🚶</span>`;
       const grow = Math.max(this._segmentMinutes(seg) || 1, 1);
@@ -461,6 +547,8 @@ class DbInfoCard extends HTMLElement {
       const label = String(seg.Name || "–").replace(/\s*\(\d+\)\s*$/, "");
       return `<span class="db-bar-leg ${this._productClass(seg.Name)}" style="flex-grow:${grow}" title="${esc(seg.Name || "")}">${esc(label)}</span>`;
     });
+    if (parts.length && this._walk(attr, "before") && details[0].Name !== "Fußweg") parts.unshift(walk);
+    if (parts.length && this._walk(attr, "after") && details[details.length - 1].Name !== "Fußweg") parts.push(walk);
     return parts.length ? `<div class="db-bar">${parts.join("")}</div>` : "";
   }
 
@@ -511,7 +599,27 @@ class DbInfoCard extends HTMLElement {
       </div>`;
   }
 
-  _dbTimeline(details) {
+  // leave: time to set off (first walk), reach: arrival at the destination (last walk)
+  _dbWalkRow(walk, leave, reach) {
+    const until = this._formatTime(reach);
+    return `
+      <div class="db-row db-transfer db-walk">
+        <div class="db-time">${leave ? `<span class="db-t">${this._formatTime(leave)}</span>` : ""}</div>
+        <div class="db-rail"></div>
+        <div class="db-transfer-text">${this._walkText(walk)}${until ? ` · an&nbsp;${until}` : ""}</div>
+        <div class="db-plat"></div>
+      </div>`;
+  }
+
+  _dbTimeline(details, attr = {}) {
+    const before = this._walk(attr, "before");
+    const after = this._walk(attr, "after");
+    return (before ? this._dbWalkRow(before, attr["Leave At"]) : "")
+      + this._dbLegs(details)
+      + (after ? this._dbWalkRow(after, null, attr["Arrive At Destination"]) : "");
+  }
+
+  _dbLegs(details) {
     const out = [];
     let prev = null;
     let walk = false;
@@ -547,14 +655,15 @@ class DbInfoCard extends HTMLElement {
       const attr = sensor.attributes;
       const key = this._connectionKey(attr);
       const isExpanded = this._expandedKey === key;
-      const details = this._parseDetails(attr.Details || []);
+      const details = this._dropStationWalks(this._parseDetails(attr.Details || []));
       const problem = this._problem(attr.Problems);
       const canceled = !!problem && problem.code === "CANCELED";
       const firstTrain = details.find(seg => seg.Name !== "Fußweg");
 
+      const times = this._times(attr);
       const transfers = attr.Transfers !== undefined && attr.Transfers !== null
         ? `${esc(attr.Transfers)}&nbsp;${Number(attr.Transfers) === 1 ? "Umstieg" : "Umstiege"}` : "";
-      const meta = [attr.Duration ? esc(attr.Duration) : "", transfers].filter(Boolean).join(`<span class="db-sep">|</span>`);
+      const meta = [times.duration ? esc(times.duration) : "", transfers].filter(Boolean).join(`<span class="db-sep">|</span>`);
 
       const start = this._config.show_start
         ? `<span class="db-start">${esc(this._formatStart(attr.Departure))}</span>${this._dbPlatform(firstTrain && firstTrain["Departure Platform"])}`
@@ -574,12 +683,12 @@ class DbInfoCard extends HTMLElement {
             ${this._pinMark(sensor)}
             ${this._config.show_start ? `<div class="dbc-start">${esc(this._formatStart(attr.Departure))}</div>` : ""}
             <div class="dbc-times">
-              <span class="db-tcol">${this._dbCompactTime(attr["Departure Time"], attr["Departure Time Real"], canceled)}</span>
+              <span class="db-tcol">${this._dbCompactTime(times.depPlanned, times.depReal, canceled)}</span>
               <span class="db-dash">–</span>
-              <span class="db-tcol">${this._dbCompactTime(attr["Arrival Time"], attr["Arrival Time Real"], canceled)}</span>
+              <span class="db-tcol">${this._dbCompactTime(times.arrPlanned, times.arrReal, canceled)}</span>
             </div>
-            ${this._dbProductBar(details) || `<div class="db-bar"></div>`}
-            ${attr.Duration ? `<div class="dbc-dur">${esc(attr.Duration)}</div>` : ""}
+            ${this._dbProductBar(details, attr) || `<div class="db-bar"></div>`}
+            ${times.duration ? `<div class="dbc-dur">${esc(times.duration)}</div>` : ""}
             ${warn}
             <div class="expand-cell">${isExpanded ? "▴" : "▾"}</div>
           </div>
@@ -589,7 +698,7 @@ class DbInfoCard extends HTMLElement {
                 <div class="db-timeline">
                   <div class="dbc-meta"><span>${meta}</span>${this._pinButton(sensor)}</div>
                   ${problem ? `<div class="db-notice db-notice-detail${canceled ? " db-notice-error" : ""}">${esc(problem.text)}</div>` : ""}
-                  ${this._dbTimeline(details)}
+                  ${this._dbTimeline(details, attr)}
                 </div>
               </div>
             </div>
@@ -603,13 +712,13 @@ class DbInfoCard extends HTMLElement {
             ${this._pinMark(sensor)}
             <div class="db-head-top">
               <div class="db-times">
-                <span class="db-tcol">${this._dbTime(attr["Departure Time"], attr["Departure Time Real"], canceled)}</span>
+                <span class="db-tcol">${this._dbTime(times.depPlanned, times.depReal, canceled)}</span>
                 <span class="db-dash">–</span>
-                <span class="db-tcol">${this._dbTime(attr["Arrival Time"], attr["Arrival Time Real"], canceled)}</span>
+                <span class="db-tcol">${this._dbTime(times.arrPlanned, times.arrReal, canceled)}</span>
               </div>
               <div class="db-meta">${meta}</div>
             </div>
-            ${this._dbProductBar(details)}
+            ${this._dbProductBar(details, attr)}
             ${notice}
             <div class="db-head-bottom">
               <div class="db-from">${start}</div>
@@ -622,7 +731,7 @@ class DbInfoCard extends HTMLElement {
                 <div class="db-timeline">
                   <div class="db-actions">${this._pinButton(sensor)}</div>
                   ${detailNotice}
-                  ${this._dbTimeline(details)}
+                  ${this._dbTimeline(details, attr)}
                 </div>
               </div>
             </div>
@@ -919,12 +1028,19 @@ ${PIN_STYLES}
 
       const depDelay = this._delayMinutes(attr["Departure Time"], attr["Departure Time Real"]);
 
-      const segmentsHtml = details.map(seg => this._renderSegment(seg)).join("");
+      const times = this._times(attr);
+      const walkRow = (walk) => walk ? `
+        <tr class="segment-walk-row">
+          <td colspan="4" class="segment-walk-cell">${this._walkText(walk)}</td>
+        </tr>` : "";
+      const segmentsHtml = walkRow(this._walk(attr, "before"))
+        + details.map(seg => this._renderSegment(seg)).join("")
+        + walkRow(this._walk(attr, "after"));
 
       const summaryHtml = `
         <tr class="detail-summary-row">
           <td colspan="4">
-            <span class="summary-pill">⏱ ${esc(attr.Duration || "–")}</span>
+            <span class="summary-pill">⏱ ${esc(times.duration || "–")}</span>
             <span class="summary-pill">🔁 ${esc(attr.Transfers !== undefined ? attr.Transfers : "–")} ${Number(attr.Transfers) === 1 ? "Umstieg" : "Umstiege"}</span>
             ${depDelay > 0 ? `<span class="summary-pill ${this._delayClass(depDelay)}">+${depDelay} Min Verspätung</span>` : ""}
             ${problem ? `<span class="summary-pill problem-pill">⚠️ ${esc(problem.text)}</span>` : ""}
@@ -941,8 +1057,8 @@ ${PIN_STYLES}
             <span class="conn-name">${esc(attr.Name || "–")}</span>
             ${problem && this._config.show_problems ? `<span class="problem-tag">${esc(problem.text)}</span>` : ""}
           </td>
-          <td class="center time-cell">${this._renderTimeCell(attr["Departure Time"], attr["Departure Time Real"], threshold)}</td>
-          <td class="center time-cell">${this._renderTimeCell(attr["Arrival Time"], attr["Arrival Time Real"], threshold)}</td>
+          <td class="center time-cell">${this._renderTimeCell(times.depPlanned, times.depReal, threshold)}</td>
+          <td class="center time-cell">${this._renderTimeCell(times.arrPlanned, times.arrReal, threshold)}</td>
           <td class="center expand-td">${this._pinMark(sensor)}<span class="expand-cell">${isExpanded ? "▴" : "▾"}</span></td>
         </tr>
         <tr class="detail-row" style="${bgStyle}">
@@ -1183,7 +1299,7 @@ ${PIN_STYLES}
   }
 
   static getStubConfig() {
-    return { entity_prefix: "", title: "", show_start: true, show_problems: false, delay_threshold: 5, max_connections: 5, hide_city: "" };
+    return { entity_prefix: "", title: "", show_start: true, show_problems: false, show_walk_before: false, show_walk_after: false, delay_threshold: 5, max_connections: 5, hide_city: "" };
   }
 }
 
@@ -1201,12 +1317,16 @@ const EDITOR_LABELS = {
   hide_city: "Ortsnamen ausblenden (optional)",
   show_start: "Start anzeigen",
   show_problems: "Warnungen unter der Verbindung anzeigen",
+  show_walk_before: "Fußweg zur ersten Haltestelle einblenden",
+  show_walk_after: "Fußweg zum Ziel einblenden",
 };
 
 const EDITOR_HELPERS = {
   entity_prefix: "Es werden nur Sensoren der DB Info Integration angeboten",
   hide_city: "Entfernt diese Ortsnamen aus dem Start, mehrere mit Komma trennen (z.B. Stuttgart, S-Feuerbach)",
   show_problems: "z.B. „Anschluss gefährdet“. In den Details stehen sie immer",
+  show_walk_before: "Abfahrt und Dauer zählen ab dem Losgehen am Start. Nur bei Zonen oder Personen als Start, ab DB Info 5.6",
+  show_walk_after: "Ankunft und Dauer zählen bis zum Zielort. Nur bei Zonen oder Personen als Ziel, ab DB Info 5.6",
 };
 
 class DbInfoCardEditor extends HTMLElement {
@@ -1302,6 +1422,8 @@ class DbInfoCardEditor extends HTMLElement {
       { name: "hide_city", selector: { text: {} } },
       { name: "show_start", selector: { boolean: {} } },
       { name: "show_problems", selector: { boolean: {} } },
+      { name: "show_walk_before", selector: { boolean: {} } },
+      { name: "show_walk_after", selector: { boolean: {} } },
     ];
   }
 
@@ -1317,6 +1439,8 @@ class DbInfoCardEditor extends HTMLElement {
       hide_city: Array.isArray(c.hide_city) ? c.hide_city.join(", ") : (c.hide_city || ""),
       show_start: c.show_start !== false,
       show_problems: c.show_problems === true,
+      show_walk_before: c.show_walk_before === true,
+      show_walk_after: c.show_walk_after === true,
     };
   }
 
